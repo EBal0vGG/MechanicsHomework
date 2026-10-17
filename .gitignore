@@ -1,0 +1,46 @@
+# Unreal Engine generated build products and local state
+Binaries/
+DerivedDataCache/
+Intermediate/
+Saved/
+Build/*
+!Build/*/
+Build/*/**
+!Build/*/PakBlacklist*.txt
+!Build/**/*.ico
+Plugins/**/Binaries/
+Plugins/**/Intermediate/
+Plugins/**/Saved/
+
+# IDE and compiler output
+.vs/
+.vscode/
+.idea/
+*.sln
+*.suo
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.opendb
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.xcodeproj/
+*.xcworkspace/
+*.dSYM/
+*.o
+*.obj
+*.pch
+*.pdb
+*.ilk
+*.exp
+*.log
+__pycache__/
+*.py[cod]
+
+# OS metadata
+.DS_Store
+._*
+Thumbs.db
+
+# Keep source assets: Content/*.uasset and Content/*.umap are required.
