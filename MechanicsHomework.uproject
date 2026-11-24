@@ -2,7 +2,7 @@
   "FileVersion": 3,
   "EngineAssociation": "5.8",
   "Category": "Education",
-  "Description": "Third Person mechanics homework: sprint, interaction and stamina.",
+  "Description": "Third Person mechanics homework: sprint, interaction, stamina, PCG and AI.",
   "Modules": [
     {
       "Name": "MechanicsHomework",
@@ -21,6 +21,10 @@
       "TargetAllowList": [
         "Editor"
       ]
+    },
+    {
+      "Name": "PCG",
+      "Enabled": true
     },
     {
       "Name": "GameplayStateTree",
