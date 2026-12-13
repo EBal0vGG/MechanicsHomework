@@ -3,17 +3,27 @@
 #include "Animation/AnimInstance.h"
 #include "Components/BrushComponent.h"
 #include "Components/CapsuleComponent.h"
+#include "Components/DirectionalLightComponent.h"
+#include "Components/ExponentialHeightFogComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Components/SkyAtmosphereComponent.h"
+#include "Components/SkyLightComponent.h"
 #include "Elements/PCGCreatePointsGrid.h"
 #include "Elements/PCGStaticMeshSpawner.h"
 #include "Elements/PCGTransformPoints.h"
 #include "Elements/PCGWorldRaycast.h"
 #include "Engine/CollisionProfile.h"
+#include "Engine/DirectionalLight.h"
+#include "Engine/ExponentialHeightFog.h"
+#include "Engine/PostProcessVolume.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkyLight.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "MechanicsAICharacter.h"
+#include "MechanicsFire.h"
 #include "MeshSelectors/PCGMeshSelectorWeighted.h"
 #include "NavMesh/NavMeshBoundsVolume.h"
 #include "NavigationSystem.h"
@@ -31,6 +41,76 @@ const FVector GuardStart(1100.0, -1000.0, 0.0);
 const FVector GuardStartSearchExtent(350.0, 350.0, 600.0);
 const FVector ObstacleArea(0.0, 0.0, 420.0);
 constexpr int32 MaxGuardSpawnAttempts = 25;
+
+void ConfigureNightLighting(UWorld& World)
+{
+    for (TActorIterator<ADirectionalLight> Moon(&World); Moon; ++Moon)
+    {
+        UDirectionalLightComponent* Light = Moon->GetComponent();
+        Light->SetMobility(EComponentMobility::Movable);
+        Light->SetWorldRotation(FRotator(-27.0, -32.0, 0.0));
+        Light->SetIntensity(1.6f);
+        Light->SetLightColor(FLinearColor(0.42f, 0.59f, 1.0f));
+        Light->SetAtmosphereSunDiskColorScale(FLinearColor(0.13f, 0.19f, 0.30f));
+    }
+
+    for (TActorIterator<ASkyAtmosphere> Atmosphere(&World); Atmosphere; ++Atmosphere)
+    {
+        Atmosphere->GetComponent()->SetSkyLuminanceFactor(FLinearColor(0.07f, 0.09f, 0.17f));
+    }
+
+    for (TActorIterator<ASkyLight> Sky(&World); Sky; ++Sky)
+    {
+        Sky->GetLightComponent()->SetIntensity(0.035f);
+        Sky->GetLightComponent()->SetLightColor(FLinearColor(0.38f, 0.57f, 1.0f));
+    }
+
+    for (TActorIterator<AExponentialHeightFog> Mist(&World); Mist; ++Mist)
+    {
+        UExponentialHeightFogComponent* Fog = Mist->GetComponent();
+        Fog->SetFogDensity(0.020f);
+        Fog->SetFogInscatteringColor(FLinearColor(0.015f, 0.027f, 0.063f));
+        Fog->SetStartDistance(350.0f);
+    }
+
+    for (TActorIterator<APostProcessVolume> Volume(&World); Volume; ++Volume)
+    {
+        // Lock exposure so the eye adaptation doesn't turn the unlit arena back into daylight.
+        FPostProcessSettings& Settings = Volume->Settings;
+        Settings.bOverride_AutoExposureMinBrightness = true;
+        Settings.bOverride_AutoExposureMaxBrightness = true;
+        Settings.bOverride_AutoExposureBias = true;
+        Settings.AutoExposureMinBrightness = 2.0f;
+        Settings.AutoExposureMaxBrightness = 2.0f;
+        Settings.AutoExposureBias = 0.0f;
+    }
+}
+
+void SpawnGuideFires(UWorld& World)
+{
+    // Inside the PCG bands, spaced away from the guard's initial patrol point.
+    const FVector Anchors[] =
+    {
+        FVector(-720.0, 540.0, 0.0), FVector(720.0, 500.0, 0.0), FVector(585.0, -650.0, 0.0)
+    };
+
+    FActorSpawnParameters Parameters;
+    Parameters.ObjectFlags |= RF_Transient;
+    Parameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+    for (const FVector& Anchor : Anchors)
+    {
+        FHitResult Ground;
+        if (World.LineTraceSingleByChannel(Ground, Anchor + FVector(0.0, 0.0, 380.0),
+            Anchor - FVector(0.0, 0.0, 400.0), ECC_WorldDynamic))
+        {
+            World.SpawnActor<AMechanicsFire>(Ground.ImpactPoint, FRotator::ZeroRotator, Parameters);
+        }
+        else
+        {
+            UE_LOG(LogMechanicsArena, Warning, TEXT("No ground for the guide fire at %s."), *Anchor.ToCompactString());
+        }
+    }
+}
 
 template <typename TVolume>
 TVolume* SpawnBoxVolume(UWorld& World, FName Name, const FVector& Center, const FVector& Extent)
@@ -166,6 +246,9 @@ void UMechanicsArenaSubsystem::OnWorldBeginPlay(UWorld& InWorld)
     {
         return;
     }
+
+    ConfigureNightLighting(InWorld);
+    SpawnGuideFires(InWorld);
 
     if (InWorld.GetNetMode() != NM_Client)
     {

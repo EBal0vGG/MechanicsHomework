@@ -8,7 +8,8 @@ enum class EMechanicsAIMoveMode : uint8
 {
     Patrol,
     Chase,
-    Flee
+    Flee,
+    StopInLight
 };
 
 UCLASS()

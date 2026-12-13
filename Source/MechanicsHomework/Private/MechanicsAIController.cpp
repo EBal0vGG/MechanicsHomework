@@ -3,6 +3,7 @@
 #include "BTService_MechanicsAwareness.h"
 #include "BTTask_MechanicsMoveGoal.h"
 #include "BehaviorTree/BehaviorTree.h"
+#include "BehaviorTree/Blackboard/BlackboardKeyType_Bool.h"
 #include "BehaviorTree/Blackboard/BlackboardKeyType_Object.h"
 #include "BehaviorTree/Blackboard/BlackboardKeyType_Vector.h"
 #include "BehaviorTree/BlackboardComponent.h"
@@ -13,8 +14,11 @@
 #include "BehaviorTree/Tasks/BTTask_MoveTo.h"
 #include "BehaviorTree/Tasks/BTTask_Wait.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "Kismet/GameplayStatics.h"
+#include "MechanicsAICharacter.h"
 #include "MechanicsCharacter.h"
+#include "MechanicsFire.h"
 #include "UObject/UnrealType.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogMechanicsAI, Log, All);
@@ -22,6 +26,7 @@ DEFINE_LOG_CATEGORY_STATIC(LogMechanicsAI, Log, All);
 const FName AMechanicsAIController::HomeLocationKey(TEXT("HomeLocation"));
 const FName AMechanicsAIController::TargetActorKey(TEXT("TargetActor"));
 const FName AMechanicsAIController::FleeFromKey(TEXT("FleeFrom"));
+const FName AMechanicsAIController::TorchExposureKey(TEXT("TorchExposure"));
 const FName AMechanicsAIController::MoveLocationKey(TEXT("MoveLocation"));
 
 namespace
@@ -45,16 +50,18 @@ void RequireKey(UBTCompositeNode& Parent, FBTCompositeChild& Child, const FName 
     Child.Decorators.Add(Decorator);
 }
 
+void AddMovementMode(UBTComposite_Sequence& Sequence, EMechanicsAIMoveMode Mode)
+{
+    auto* Goal = NewObject<UBTTask_MechanicsMoveGoal>(Sequence.GetOuter());
+    Goal->Mode = Mode;
+    Sequence.Children.AddDefaulted_GetRef().ChildTask = Goal;
+}
+
 void AddMove(
     UBTComposite_Sequence& Sequence, EMechanicsAIMoveMode Mode, FName GoalKey, float AcceptanceRadius)
 {
-    UObject* Tree = Sequence.GetOuter();
-
-    auto* Goal = NewObject<UBTTask_MechanicsMoveGoal>(Tree);
-    Goal->Mode = Mode;
-    Sequence.Children.AddDefaulted_GetRef().ChildTask = Goal;
-
-    auto* Move = NewObject<UBTTask_MoveTo>(Tree);
+    AddMovementMode(Sequence, Mode);
+    auto* Move = NewObject<UBTTask_MoveTo>(Sequence.GetOuter());
     SelectBlackboardKey(*Move, GoalKey);
     Move->AcceptableRadius = FValueOrBBKey_Float(AcceptanceRadius);
     Move->bAllowPartialPath = FValueOrBBKey_Bool(false);
@@ -88,16 +95,17 @@ UBehaviorTree* CreateBehaviorTree(UObject& Owner)
     AddBlackboardKey<UBlackboardKeyType_Object>(*Blackboard, FKeys::TargetActorKey)->BaseClass = AActor::StaticClass();
     AddBlackboardKey<UBlackboardKeyType_Vector>(*Blackboard, FKeys::HomeLocationKey);
     AddBlackboardKey<UBlackboardKeyType_Vector>(*Blackboard, FKeys::FleeFromKey);
+    AddBlackboardKey<UBlackboardKeyType_Bool>(*Blackboard, FKeys::TorchExposureKey);
     AddBlackboardKey<UBlackboardKeyType_Vector>(*Blackboard, FKeys::MoveLocationKey);
     Tree->BlackboardAsset = Blackboard;
 
     auto* Selector = NewObject<UBTComposite_Selector>(Tree);
-    Selector->NodeName = TEXT("Flee, chase, or patrol");
+    Selector->NodeName = TEXT("Retreat, stop in torchlight, chase, or patrol");
     Selector->Services.Add(NewObject<UBTService_MechanicsAwareness>(Tree));
     Tree->RootNode = Selector;
 
     auto* Flee = NewObject<UBTComposite_Selector>(Tree);
-    Flee->NodeName = TEXT("Flee after interaction");
+    Flee->NodeName = TEXT("Leave safe zone or flee after interaction");
     FBTCompositeChild& FleeBranch = Selector->Children.AddDefaulted_GetRef();
     FleeBranch.ChildComposite = Flee;
     RequireKey(*Selector, FleeBranch, FKeys::FleeFromKey);
@@ -108,6 +116,14 @@ UBehaviorTree* CreateBehaviorTree(UObject& Owner)
     AddMove(*Escape, EMechanicsAIMoveMode::Flee, FKeys::MoveLocationKey, 40.0f);
     AddWait(*Escape, 0.15f);
     AddWait(*Flee, 0.25f);
+
+    auto* StopInLight = NewObject<UBTComposite_Sequence>(Tree);
+    StopInLight->NodeName = TEXT("Stop in torchlight");
+    FBTCompositeChild& TorchBranch = Selector->Children.AddDefaulted_GetRef();
+    TorchBranch.ChildComposite = StopInLight;
+    RequireKey(*Selector, TorchBranch, FKeys::TorchExposureKey);
+    AddMovementMode(*StopInLight, EMechanicsAIMoveMode::StopInLight);
+    AddWait(*StopInLight, 0.25f);
 
     auto* Chase = NewObject<UBTComposite_Selector>(Tree);
     Chase->NodeName = TEXT("Chase player");
@@ -151,7 +167,9 @@ void AMechanicsAIController::OnPossess(APawn* InPawn)
     Blackboard->SetValueAsVector(HomeLocationKey, InPawn->GetNavAgentLocation());
     Blackboard->ClearValue(TargetActorKey);
     Blackboard->ClearValue(FleeFromKey);
+    Blackboard->ClearValue(TorchExposureKey);
     Blackboard->ClearValue(MoveLocationKey);
+    LastAwarenessUpdate = GetWorld()->GetTimeSeconds();
     RefreshPlayerAwareness();
 
     if (!RunBehaviorTree(BehaviorTree))
@@ -168,6 +186,7 @@ void AMechanicsAIController::OnUnPossess()
     }
     ObservedPlayer.Reset();
     FleeUntil = 0.0;
+    LastAwarenessUpdate = 0.0;
 
     Super::OnUnPossess();
 }
@@ -175,8 +194,8 @@ void AMechanicsAIController::OnUnPossess()
 void AMechanicsAIController::RefreshPlayerAwareness()
 {
     UBlackboardComponent* Blackboard = GetBlackboardComponent();
-    const APawn* Guard = GetPawn();
-    if (!Blackboard || !Guard)
+    AMechanicsAICharacter* Guard = Cast<AMechanicsAICharacter>(GetPawn());
+    if (!Blackboard || !Guard || Guard->IsDissolving())
     {
         return;
     }
@@ -195,9 +214,44 @@ void AMechanicsAIController::RefreshPlayerAwareness()
         }
     }
 
+    const FVector GuardLocation = Guard->GetActorLocation();
+    bool bPlayerIsSafe = false;
+    const AMechanicsFire* GuardZone = nullptr;
+    for (TActorIterator<AMechanicsFire> Fire(GetWorld()); Fire; ++Fire)
+    {
+        bPlayerIsSafe |= Player && Fire->IsInsideSafeZone(Player->GetActorLocation());
+        if (Fire->IsInsideSafeZone(GuardLocation))
+        {
+            GuardZone = *Fire;
+        }
+    }
+
+    const double Now = GetWorld()->GetTimeSeconds();
+    if (GuardZone)
+    {
+        Blackboard->SetValueAsVector(FleeFromKey, GuardZone->GetActorLocation());
+    }
+    else if (Now < FleeUntil)
+    {
+        Blackboard->SetValueAsVector(FleeFromKey, InteractionOrigin);
+    }
+    else
+    {
+        Blackboard->ClearValue(FleeFromKey);
+    }
+
+    const bool bWasExposed = Blackboard->GetValueAsBool(TorchExposureKey);
+    const bool bTorchExposed = Player && Player->IsIlluminatedByTorch(GuardLocation, Guard);
+    Blackboard->SetValueAsBool(TorchExposureKey, bTorchExposed);
+    if (bTorchExposed && bWasExposed)
+    {
+        Guard->ApplyTorchDamage(static_cast<float>(Now - LastAwarenessUpdate));
+    }
+    LastAwarenessUpdate = Now;
+
     const bool bAlreadyDetected = Player && Blackboard->GetValueAsObject(TargetActorKey) == Player;
     const float Radius = bAlreadyDetected ? FMath::Max(LoseTargetRadius, DetectionRadius) : DetectionRadius;
-    if (Player && FVector::DistSquared(Guard->GetActorLocation(), Player->GetActorLocation()) <= FMath::Square(Radius))
+    if (Player && !bPlayerIsSafe && FVector::DistSquared(GuardLocation, Player->GetActorLocation()) <= FMath::Square(Radius))
     {
         Blackboard->SetValueAsObject(TargetActorKey, Player);
     }
@@ -205,27 +259,21 @@ void AMechanicsAIController::RefreshPlayerAwareness()
     {
         Blackboard->ClearValue(TargetActorKey);
     }
-
-    if (GetWorld()->GetTimeSeconds() >= FleeUntil)
-    {
-        Blackboard->ClearValue(FleeFromKey);
-    }
 }
 
 void AMechanicsAIController::OnPlayerInteraction()
 {
     const AMechanicsCharacter* Player = ObservedPlayer.Get();
-    const APawn* Guard = GetPawn();
-    UBlackboardComponent* Blackboard = GetBlackboardComponent();
-    if (!Player || !Guard || !Blackboard)
+    const AMechanicsAICharacter* Guard = Cast<AMechanicsAICharacter>(GetPawn());
+    if (!Player || !Guard || Guard->IsDissolving())
     {
         return;
     }
 
-    const FVector Origin = Player->GetNavAgentLocation();
     if (FVector::DistSquared(Guard->GetActorLocation(), Player->GetActorLocation()) <= FMath::Square(InteractionRadius))
     {
+        InteractionOrigin = Player->GetNavAgentLocation();
         FleeUntil = GetWorld()->GetTimeSeconds() + FleeDuration;
-        Blackboard->SetValueAsVector(FleeFromKey, Origin);
+        RefreshPlayerAwareness();
     }
 }

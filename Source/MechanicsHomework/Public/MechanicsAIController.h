@@ -15,6 +15,7 @@ public:
     static const FName HomeLocationKey;
     static const FName TargetActorKey;
     static const FName FleeFromKey;
+    static const FName TorchExposureKey;
     static const FName MoveLocationKey;
 
     void RefreshPlayerAwareness();
@@ -43,5 +44,7 @@ private:
     float FleeDuration = 3.0f;
 
     TWeakObjectPtr<AMechanicsCharacter> ObservedPlayer;
+    FVector InteractionOrigin = FVector::ZeroVector;
     double FleeUntil = 0.0;
+    double LastAwarenessUpdate = 0.0;
 };

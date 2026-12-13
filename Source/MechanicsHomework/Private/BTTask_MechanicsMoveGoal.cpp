@@ -95,12 +95,18 @@ EBTNodeResult::Type UBTTask_MechanicsMoveGoal::ExecuteTask(UBehaviorTreeComponen
     AAIController* Controller = OwnerComp.GetAIOwner();
     UBlackboardComponent* Blackboard = OwnerComp.GetBlackboardComponent();
     AMechanicsAICharacter* Guard = Controller ? Cast<AMechanicsAICharacter>(Controller->GetPawn()) : nullptr;
-    if (!Guard || !Blackboard)
+    if (!Guard || !Blackboard || Guard->IsDissolving())
     {
         return EBTNodeResult::Failed;
     }
 
     UCharacterMovementComponent* Movement = Guard->GetCharacterMovement();
+    if (Mode == EMechanicsAIMoveMode::StopInLight)
+    {
+        Controller->StopMovement();
+        Movement->StopMovementImmediately();
+        return EBTNodeResult::Succeeded;
+    }
     if (Mode == EMechanicsAIMoveMode::Chase)
     {
         Movement->MaxWalkSpeed = Guard->ChaseSpeed;

@@ -4,8 +4,14 @@
 #include "GameFramework/Character.h"
 #include "MechanicsCharacter.generated.h"
 
+class UEnhancedInputLocalPlayerSubsystem;
 class UInputAction;
 class UInputComponent;
+class UInputMappingContext;
+class UMaterialInterface;
+class UMaterialInstanceDynamic;
+class UPointLightComponent;
+class UStaticMeshComponent;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnInteractionTriggered);
 
@@ -24,6 +30,8 @@ public:
     virtual void Tick(float DeltaSeconds) override;
     virtual void SetupPlayerInputComponent(UInputComponent* PlayerInputComponent) override;
     virtual void UnPossessed() override;
+
+    bool IsIlluminatedByTorch(const FVector& Target, const AActor* TargetActor = nullptr) const;
 
     /** Bind a Blueprint event to this delegate to print "Interaction triggered!". */
     UPROPERTY(BlueprintAssignable, Category = "Mechanics|Interaction")
@@ -73,6 +81,38 @@ private:
     void UpdateStaminaDisplay();
     void RemoveStaminaDisplay();
     uint64 GetStaminaMessageKey() const;
+
+    void RemoveTorchInputMapping();
+    void ToggleTorch();
+    void UpdateTorchVisuals();
+
+    UFUNCTION()
+    void RefillAtNearbyFire();
+
+    UPROPERTY(VisibleAnywhere, Category = "Mechanics|Torch")
+    TObjectPtr<UStaticMeshComponent> TorchHandle;
+
+    UPROPERTY(VisibleAnywhere, Category = "Mechanics|Torch")
+    TObjectPtr<UStaticMeshComponent> TorchTip;
+
+    UPROPERTY(VisibleAnywhere, Category = "Mechanics|Torch")
+    TObjectPtr<UPointLightComponent> TorchLight;
+
+    UPROPERTY()
+    TObjectPtr<UMaterialInterface> TorchFlameMaterial;
+
+    UPROPERTY(Transient)
+    TObjectPtr<UMaterialInstanceDynamic> TorchFlame;
+
+    UPROPERTY(Transient)
+    TObjectPtr<UInputAction> ToggleTorchAction;
+
+    UPROPERTY(Transient)
+    TObjectPtr<UInputMappingContext> TorchMappingContext;
+
+    TWeakObjectPtr<UEnhancedInputLocalPlayerSubsystem> TorchInputSubsystem;
+    float TorchFuel = 0.0f;
+    bool bTorchLit = false;
 
     // Deliberately stays true after exhaustion: release Shift before recovering/restarting.
     bool bSprintHeld = false;

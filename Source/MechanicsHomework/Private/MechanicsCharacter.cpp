@@ -1,16 +1,75 @@
 #include "MechanicsCharacter.h"
 
+#include "CollisionQueryParams.h"
+#include "Components/PointLightComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "EnhancedInputComponent.h"
+#include "EnhancedInputSubsystems.h"
 #include "Engine/Engine.h"
+#include "Engine/LocalPlayer.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/World.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/PlayerController.h"
 #include "InputAction.h"
+#include "InputCoreTypes.h"
+#include "InputMappingContext.h"
 #include "InputTriggers.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "MechanicsFire.h"
+#include "UObject/ConstructorHelpers.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogMechanicsCharacter, Log, All);
+
+namespace
+{
+constexpr float TorchBurnTime = 30.0f;
+constexpr float FullTorchRadius = 700.0f;
+constexpr float LowTorchRadius = 245.0f;
+constexpr float FullTorchIntensity = 1300.0f;
+constexpr float LowTorchIntensity = 180.0f;
+const FName TorchGlowParameter(TEXT("Glow"));
+}
 
 AMechanicsCharacter::AMechanicsCharacter()
 {
     PrimaryActorTick.bCanEverTick = true;
+
+    static ConstructorHelpers::FObjectFinder<UStaticMesh> HandleMesh(
+        TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
+    static ConstructorHelpers::FObjectFinder<UStaticMesh> TipMesh(
+        TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> FlameMaterial(
+        TEXT("/Game/ThirdPerson/Materials/M_TorchFlame.M_TorchFlame"));
+    TorchFlameMaterial = FlameMaterial.Object;
+
+    TorchHandle = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("TorchHandle"));
+    TorchHandle->SetupAttachment(GetRootComponent());
+    TorchHandle->SetRelativeLocation(FVector(38.0f, 43.0f, 4.0f));
+    TorchHandle->SetRelativeScale3D(FVector(0.055f, 0.055f, 0.46f));
+    TorchHandle->SetStaticMesh(HandleMesh.Object);
+    TorchHandle->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+    TorchHandle->SetCanEverAffectNavigation(false);
+    TorchHandle->SetCastShadow(false);
+
+    TorchTip = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("TorchTip"));
+    TorchTip->SetupAttachment(GetRootComponent());
+    TorchTip->SetRelativeLocation(FVector(38.0f, 43.0f, 29.0f));
+    TorchTip->SetRelativeScale3D(FVector(0.13f, 0.13f, 0.19f));
+    TorchTip->SetStaticMesh(TipMesh.Object);
+    TorchTip->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+    TorchTip->SetCanEverAffectNavigation(false);
+    TorchTip->SetCastShadow(false);
+
+    TorchLight = CreateDefaultSubobject<UPointLightComponent>(TEXT("TorchLight"));
+    TorchLight->SetupAttachment(GetRootComponent());
+    TorchLight->SetRelativeLocation(FVector(38.0f, 43.0f, 39.0f));
+    TorchLight->SetMobility(EComponentMobility::Movable);
+    TorchLight->SetLightColor(FColor(255, 166, 88));
+    TorchLight->SetIntensityUnits(ELightUnits::Lumens);
+    TorchLight->SetAttenuationRadius(FullTorchRadius);
+    TorchLight->SetIntensity(FullTorchIntensity);
+    TorchLight->SetVisibility(false);
 }
 
 void AMechanicsCharacter::BeginPlay()
@@ -20,8 +79,18 @@ void AMechanicsCharacter::BeginPlay()
     Stamina = MaxStamina;
     bSprintHeld = false;
     bIsSprinting = false;
+    TorchFuel = TorchBurnTime;
+    bTorchLit = false;
+
+    if (TorchFlameMaterial)
+    {
+        TorchFlame = UMaterialInstanceDynamic::Create(TorchFlameMaterial, this);
+        TorchTip->SetMaterial(0, TorchFlame);
+    }
+    UpdateTorchVisuals();
 
     Super::BeginPlay();
+    OnInteractionTriggered.AddUniqueDynamic(this, &AMechanicsCharacter::RefillAtNearbyFire);
 
     // Blueprint initialization may configure movement, so capture its final initial speed.
     if (const UCharacterMovementComponent* Movement = GetCharacterMovement())
@@ -74,6 +143,85 @@ void AMechanicsCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInput
             TEXT("%s: assign IA_Interact to InteractAction in Blueprint Class Defaults."),
             *GetNameSafe(this));
     }
+
+    const APlayerController* PlayerController = Cast<APlayerController>(GetController());
+    ULocalPlayer* LocalPlayer = PlayerController ? PlayerController->GetLocalPlayer() : nullptr;
+    auto* InputSubsystem = LocalPlayer
+        ? LocalPlayer->GetSubsystem<UEnhancedInputLocalPlayerSubsystem>() : nullptr;
+    if (InputSubsystem)
+    {
+        if (!TorchMappingContext)
+        {
+            ToggleTorchAction = NewObject<UInputAction>(this, TEXT("IA_ToggleTorch"));
+            ToggleTorchAction->ValueType = EInputActionValueType::Boolean;
+            TorchMappingContext = NewObject<UInputMappingContext>(this, TEXT("IMC_Torch"));
+            TorchMappingContext->MapKey(ToggleTorchAction.Get(), EKeys::F);
+        }
+
+        if (TorchInputSubsystem.Get() != InputSubsystem)
+        {
+            RemoveTorchInputMapping();
+            InputSubsystem->AddMappingContext(TorchMappingContext.Get(), 0);
+            TorchInputSubsystem = InputSubsystem;
+        }
+        EnhancedInput->BindAction(ToggleTorchAction.Get(), ETriggerEvent::Started,
+            this, &AMechanicsCharacter::ToggleTorch);
+    }
+}
+
+void AMechanicsCharacter::RemoveTorchInputMapping()
+{
+    if (UEnhancedInputLocalPlayerSubsystem* InputSubsystem = TorchInputSubsystem.Get())
+    {
+        InputSubsystem->RemoveMappingContext(TorchMappingContext.Get());
+    }
+    TorchInputSubsystem.Reset();
+}
+
+void AMechanicsCharacter::ToggleTorch()
+{
+    bTorchLit = !bTorchLit && TorchFuel > 0.0f;
+    UpdateTorchVisuals();
+}
+
+void AMechanicsCharacter::RefillAtNearbyFire()
+{
+    if (AMechanicsFire::IsNearFire(*this))
+    {
+        TorchFuel = TorchBurnTime;
+        UpdateTorchVisuals();
+    }
+}
+
+void AMechanicsCharacter::UpdateTorchVisuals()
+{
+    const float FuelFraction = TorchFuel / TorchBurnTime;
+    TorchLight->SetAttenuationRadius(FMath::Lerp(LowTorchRadius, FullTorchRadius, FuelFraction));
+    TorchLight->SetIntensity(FMath::Lerp(LowTorchIntensity, FullTorchIntensity, FuelFraction));
+    TorchLight->SetVisibility(bTorchLit);
+    if (TorchFlame)
+    {
+        TorchFlame->SetScalarParameterValue(TorchGlowParameter,
+            bTorchLit ? FMath::Lerp(0.3f, 1.0f, FuelFraction) : 0.0f);
+    }
+}
+
+bool AMechanicsCharacter::IsIlluminatedByTorch(const FVector& Target, const AActor* TargetActor) const
+{
+    if (!bTorchLit)
+    {
+        return false;
+    }
+
+    const FVector LightOrigin = TorchLight->GetComponentLocation();
+    if (FVector::DistSquared(LightOrigin, Target) > FMath::Square(TorchLight->AttenuationRadius))
+    {
+        return false;
+    }
+
+    FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(TorchVisibility), false, this);
+    QueryParams.AddIgnoredActor(TargetActor);
+    return !GetWorld()->LineTraceTestByChannel(LightOrigin, Target, ECC_Visibility, QueryParams);
 }
 
 void AMechanicsCharacter::StartSprint()
@@ -154,6 +302,13 @@ void AMechanicsCharacter::Tick(float DeltaSeconds)
             Stamina + FMath::Max(0.0f, StaminaRecoveryPerSecond) * ElapsedSeconds);
     }
 
+    if (bTorchLit)
+    {
+        TorchFuel = FMath::Max(0.0f, TorchFuel - ElapsedSeconds);
+        bTorchLit = TorchFuel > 0.0f;
+        UpdateTorchVisuals();
+    }
+
     UpdateStaminaDisplay();
 }
 
@@ -181,7 +336,8 @@ void AMechanicsCharacter::UpdateStaminaDisplay()
 
     // Debug text is suitable for PIE/Development, the same context as the required Print String.
     GEngine->AddOnScreenDebugMessage(GetStaminaMessageKey(), 1.5f, Color,
-        FString::Printf(TEXT("Stamina: %.1f / %.1f | %s"), Stamina, Capacity, Hint));
+        FString::Printf(TEXT("Stamina: %.1f / %.1f | %s\nTorch [F]: %s | Fuel: %.1f / %.0f s | E: refill at fire"),
+            Stamina, Capacity, Hint, bTorchLit ? TEXT("On") : TEXT("Off"), TorchFuel, TorchBurnTime));
     bStaminaDisplayVisible = true;
 }
 
@@ -198,6 +354,9 @@ void AMechanicsCharacter::UnPossessed()
 {
     StopSprint();
     RemoveStaminaDisplay();
+    RemoveTorchInputMapping();
+    bTorchLit = false;
+    UpdateTorchVisuals();
     Super::UnPossessed();
 }
 
@@ -205,5 +364,7 @@ void AMechanicsCharacter::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
     StopSprint();
     RemoveStaminaDisplay();
+    RemoveTorchInputMapping();
+    OnInteractionTriggered.RemoveDynamic(this, &AMechanicsCharacter::RefillAtNearbyFire);
     Super::EndPlay(EndPlayReason);
 }
